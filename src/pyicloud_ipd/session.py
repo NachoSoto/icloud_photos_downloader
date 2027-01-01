@@ -50,6 +50,7 @@ class PyiCloudSession(Session):
         self, service: Any, response_observer: Callable[[Mapping[str, Any]], None] | None = None
     ):
         self.service = service
+        self.persist = True
         self.response_observer = response_observer
         super().__init__()
 
@@ -88,14 +89,15 @@ class PyiCloudSession(Session):
                 session_arg = value
                 self.service.session_data.update({session_arg: response.headers.get(header)})
 
-        # Save session_data to file
-        with open(self.service.session_path, "w", encoding="utf-8") as outfile:
-            json.dump(self.service.session_data, outfile)
-            LOGGER.debug("Saved session data to file")
+        if self.persist:
+            # Save session_data to file
+            with open(self.service.session_path, "w", encoding="utf-8") as outfile:
+                json.dump(self.service.session_data, outfile)
+                LOGGER.debug("Saved session data to file")
 
-        # Save cookies to file
-        self.cookies.save(ignore_discard=True, ignore_expires=True)  # type: ignore[attr-defined]
-        LOGGER.debug("Cookies saved to %s", self.service.cookiejar_path)
+            # Save cookies to file
+            self.cookies.save(ignore_discard=True, ignore_expires=True)  # type: ignore[attr-defined]
+            LOGGER.debug("Cookies saved to %s", self.service.cookiejar_path)
 
         if not response.ok and (
             content_type not in json_mimetypes or response.status_code in [421, 450, 500]

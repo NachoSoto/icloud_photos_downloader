@@ -21,6 +21,8 @@ from uuid import uuid1, uuid4
 # BIGNUM, dropping leading 0x00 bytes and breaking SRP sign-in (#1583).
 import srp._pysrp as srp
 from requests import PreparedRequest, Request, Response
+from requests.adapters import HTTPAdapter
+from requests.cookies import RequestsCookieJar
 
 from foundation.core import compose, constant, identity
 from foundation.json import (
@@ -83,6 +85,14 @@ def _init_refused_once(response: Response) -> bool:
     )
 
 
+class MemorySession(NamedTuple):
+    """Caller-owned state. No session or cookie files. The caller supplies the password provider."""
+
+    data: Dict[str, Any]
+    cookies: RequestsCookieJar
+    transport: HTTPAdapter
+
+
 class PyiCloudService:
     """
     A base authentication class for the iCloud service. Handles the
@@ -106,6 +116,7 @@ class PyiCloudService:
         with_family: bool = True,
         http_timeout: float = 30.0,
         ignore_indexing_state: bool = False,
+        memory_session: MemorySession | None = None,
     ):
         self.apple_id = apple_id
         self.password_provider: Callable[[], str | None] = password_provider
@@ -136,26 +147,31 @@ class PyiCloudService:
 
         self.domain = domain
 
-        if cookie_directory:
-            self._cookie_directory = path.expanduser(path.normpath(cookie_directory))
-            # also create missing parent folders, e.g. --cookie-directory ~/icloudpd/cookies
-            makedirs(self._cookie_directory, 0o700, exist_ok=True)
+        if memory_session is not None:
+            if cookie_directory or not verify or response_observer is not None:
+                raise ValueError("Memory sessions require TLS and no file or response recording")
+            self.session_data = memory_session.data
         else:
-            topdir = path.join(gettempdir(), "pyicloud")
-            self._cookie_directory = path.join(topdir, getpass.getuser())
-            if not path.exists(topdir):
-                mkdir(topdir, 0o777)
-            if not path.exists(self._cookie_directory):
-                mkdir(self._cookie_directory, 0o700)
+            if cookie_directory:
+                self._cookie_directory = path.expanduser(path.normpath(cookie_directory))
+                # also create missing parent folders, e.g. --cookie-directory ~/icloudpd/cookies
+                makedirs(self._cookie_directory, 0o700, exist_ok=True)
+            else:
+                topdir = path.join(gettempdir(), "pyicloud")
+                self._cookie_directory = path.join(topdir, getpass.getuser())
+                if not path.exists(topdir):
+                    mkdir(topdir, 0o777)
+                if not path.exists(self._cookie_directory):
+                    mkdir(self._cookie_directory, 0o700)
 
-        LOGGER.debug("Using session file %s", self.session_path)
+            LOGGER.debug("Using session file %s", self.session_path)
 
-        self.session_data = {}
-        try:
-            with open(self.session_path, encoding="utf-8") as session_f:
-                self.session_data = json.load(session_f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            LOGGER.info("Session file does not exist")
+            self.session_data = {}
+            try:
+                with open(self.session_path, encoding="utf-8") as session_f:
+                    self.session_data = json.load(session_f)
+            except (FileNotFoundError, json.JSONDecodeError):
+                LOGGER.info("Session file does not exist")
         session_client_id: str | None = self.session_data.get("client_id")
         if session_client_id:
             self.client_id = session_client_id
@@ -185,6 +201,7 @@ class PyiCloudService:
             self, apply_rules_and_observe if self.response_observer else None
         )
         self.session.verify = verify
+        self.session.persist = memory_session is None
         self.session.headers.update(
             {
                 "Origin": self.HOME_ENDPOINT,
@@ -193,17 +210,23 @@ class PyiCloudService:
             }
         )
 
-        cookiejar_path = self.cookiejar_path
-        self.session.cookies = cookielib.LWPCookieJar(filename=cookiejar_path)  # type: ignore[assignment]
-        if path.exists(cookiejar_path):
-            try:
-                self.session.cookies.load(ignore_discard=True, ignore_expires=True)  # type: ignore[attr-defined]
-                LOGGER.debug("Read cookies from %s", cookiejar_path)
-            except (FileNotFoundError, OSError):
-                # Most likely a pickled cookiejar from earlier versions.
-                # The cookiejar will get replaced with a valid one after
-                # successful authentication.
-                LOGGER.warning("Failed to read cookiejar %s", cookiejar_path)
+        if memory_session is not None:
+            self.session.trust_env = False
+            self.session.adapters.clear()
+            self.session.mount("https://", memory_session.transport)
+            self.session.cookies = memory_session.cookies
+        else:
+            cookiejar_path = self.cookiejar_path
+            self.session.cookies = cookielib.LWPCookieJar(filename=cookiejar_path)  # type: ignore[assignment]
+            if path.exists(cookiejar_path):
+                try:
+                    self.session.cookies.load(ignore_discard=True, ignore_expires=True)  # type: ignore[attr-defined]
+                    LOGGER.debug("Read cookies from %s", cookiejar_path)
+                except (FileNotFoundError, OSError):
+                    # Most likely a pickled cookiejar from earlier versions.
+                    # The cookiejar will get replaced with a valid one after
+                    # successful authentication.
+                    LOGGER.warning("Failed to read cookiejar %s", cookiejar_path)
 
         # Unsure if this is still needed
         self.params = {
